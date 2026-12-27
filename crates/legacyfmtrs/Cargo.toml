@@ -1,0 +1,11 @@
+[package]
+name = "legacyfmtrs"
+description = "Safe Rust API for FLV, AVI, ASF, and NUT legacy media containers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+legacyfmtrs-core = { path = "../legacyfmtrs-core" }

@@ -1,0 +1,14 @@
+[package]
+name = "legacyfmtrs-web"
+description = "Minimal wasm32-unknown-unknown container inspector for FLV, AVI, ASF, and NUT"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+legacyfmtrs-core = { path = "../legacyfmtrs-core" }

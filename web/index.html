@@ -1,0 +1,221 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>legacyfmtrs Container Inspector</title>
+<style>
+  :root {
+    --bg: #070709;
+    --panel: #101116;
+    --border: #1e212b;
+    --text: #e6e8ef;
+    --muted: #8b92a5;
+    --accent: #5eead4;
+    --warn: #fbbf24;
+    --err: #f87171;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    min-height: 100vh;
+    padding: 32px 20px;
+  }
+  .wrap { max-width: 960px; margin: 0 auto; }
+  h1 {
+    font-size: 1.4rem;
+    letter-spacing: 0.04em;
+    margin: 0 0 6px;
+    color: var(--accent);
+  }
+  .sub { color: var(--muted); font-size: 0.85rem; margin-bottom: 24px; }
+  .drop {
+    background: var(--panel);
+    border: 1px dashed var(--border);
+    border-radius: 10px;
+    padding: 36px 20px;
+    text-align: center;
+    cursor: pointer;
+    transition: border-color 0.15s ease;
+  }
+  .drop.active, .drop:hover { border-color: var(--accent); }
+  .drop input { display: none; }
+  .card {
+    margin-top: 20px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 18px;
+  }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+    gap: 12px;
+    margin-bottom: 16px;
+  }
+  .stat {
+    background: #0b0c10;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 12px;
+  }
+  .label { color: var(--muted); font-size: 0.72rem; text-transform: uppercase; }
+  .val { font-size: 1.05rem; margin-top: 4px; color: var(--text); }
+  table { width: 100%; border-collapse: collapse; font-size: 0.82rem; }
+  th, td {
+    text-align: left;
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--border);
+  }
+  th { color: var(--muted); font-weight: 500; }
+  pre {
+    background: #0b0c10;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 12px;
+    overflow-x: auto;
+    font-size: 0.78rem;
+    color: #cbd5e1;
+    margin: 0;
+  }
+  .warn { color: var(--warn); font-size: 0.8rem; margin-top: 8px; }
+  .err { color: var(--err); font-size: 0.85rem; }
+  .hidden { display: none; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>legacyfmtrs</h1>
+  <div class="sub">Zero-dependency Rust/WASM inspector for FLV, AVI, ASF/WMV, and NUT containers. Files stay local in your browser.</div>
+
+  <label class="drop" id="drop">
+    <input type="file" id="fileInput" accept=".flv,.avi,.asf,.wmv,.nut,*/*">
+    <div id="status">Loading legacyfmtrs_web.wasm...</div>
+  </label>
+
+  <div class="card hidden" id="output">
+    <div class="grid" id="stats"></div>
+    <table id="tracksTable">
+      <thead>
+        <tr>
+          <th>#</th><th>Kind</th><th>Codec</th><th>FourCC</th><th>Details</th>
+        </tr>
+      </thead>
+      <tbody id="tracksBody"></tbody>
+    </table>
+    <div id="warnings"></div>
+    <h3 style="font-size:0.85rem;color:var(--muted);margin:16px 0 8px;">RAW JSON</h3>
+    <pre id="rawJson"></pre>
+  </div>
+</div>
+
+<script>
+let wasm = null;
+const drop = document.getElementById("drop");
+const input = document.getElementById("fileInput");
+const statusEl = document.getElementById("status");
+const output = document.getElementById("output");
+const statsEl = document.getElementById("stats");
+const tracksBody = document.getElementById("tracksBody");
+const warningsEl = document.getElementById("warnings");
+const rawJson = document.getElementById("rawJson");
+
+async function loadWasm() {
+  try {
+    const resp = await fetch("legacyfmtrs_web.wasm");
+    const { instance } = await WebAssembly.instantiate(await resp.arrayBuffer(), {});
+    wasm = instance.exports;
+    statusEl.textContent = "Drop a .flv, .avi, .asf/.wmv, or .nut file here, or click to select";
+  } catch (e) {
+    statusEl.textContent = "Failed to load legacyfmtrs_web.wasm: " + e.message;
+  }
+}
+
+function inspectBytes(bytes, name) {
+  if (!wasm) return;
+  const ptr = wasm.alloc_buf(bytes.length);
+  const mem = new Uint8Array(wasm.memory.buffer, ptr, bytes.length);
+  mem.set(bytes);
+  wasm.inspect_container(ptr, bytes.length);
+  const rPtr = wasm.result_ptr();
+  const rLen = wasm.result_len();
+  const jsonBytes = new Uint8Array(wasm.memory.buffer, rPtr, rLen);
+  const text = new TextDecoder().decode(jsonBytes);
+  wasm.free_buf(ptr, bytes.length);
+
+  output.classList.remove("hidden");
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    statsEl.innerHTML = `<div class="err">Invalid JSON response</div>`;
+    rawJson.textContent = text;
+    return;
+  }
+  rawJson.textContent = JSON.stringify(data, null, 2);
+
+  if (data.error) {
+    statsEl.innerHTML = `<div class="err">${escapeHtml(name)}: ${escapeHtml(data.error)}</div>`;
+    tracksBody.innerHTML = "";
+    warningsEl.innerHTML = "";
+    return;
+  }
+
+  const dur = data.duration_ms != null ? (data.duration_ms / 1000).toFixed(2) + " s" : "n/a";
+  statsEl.innerHTML = [
+    ["File", name],
+    ["Format", String(data.format || "unknown").toUpperCase()],
+    ["Size", formatBytes(data.file_size)],
+    ["Duration", dur],
+    ["Packets", String(data.packet_count)],
+    ["Keyframes", String(data.keyframe_count)],
+  ].map(([k, v]) => `<div class="stat"><div class="label">${escapeHtml(k)}</div><div class="val">${escapeHtml(v)}</div></div>`).join("");
+
+  tracksBody.innerHTML = (data.tracks || []).map(t => {
+    const details = [];
+    if (t.width && t.height) details.push(`${t.width}x${t.height}`);
+    if (t.frame_rate) details.push(`${Number(t.frame_rate).toFixed(2)} fps`);
+    if (t.sample_rate) details.push(`${t.sample_rate} Hz`);
+    if (t.channels) details.push(`${t.channels} ch`);
+    if (t.bitrate) details.push(`${Math.round(t.bitrate / 1000)} kbps`);
+    return `<tr><td>${t.index}</td><td>${escapeHtml(t.kind)}</td><td>${escapeHtml(t.codec)}</td><td>${escapeHtml(t.fourcc || "-")}</td><td>${escapeHtml(details.join(", ") || "-")}</td></tr>`;
+  }).join("");
+
+  warningsEl.innerHTML = (data.warnings || []).map(w => `<div class="warn">Warning: ${escapeHtml(w)}</div>`).join("");
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, c => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;"
+  }[c]));
+}
+
+function formatBytes(n) {
+  if (n < 1024) return n + " B";
+  if (n < 1048576) return (n / 1024).toFixed(1) + " KiB";
+  return (n / 1048576).toFixed(2) + " MiB";
+}
+
+function handleFile(file) {
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = () => inspectBytes(new Uint8Array(reader.result), file.name);
+  reader.readAsArrayBuffer(file);
+}
+
+input.addEventListener("change", () => handleFile(input.files[0]));
+drop.addEventListener("dragover", e => { e.preventDefault(); drop.classList.add("active"); });
+drop.addEventListener("dragleave", () => drop.classList.remove("active"));
+drop.addEventListener("drop", e => {
+  e.preventDefault();
+  drop.classList.remove("active");
+  handleFile(e.dataTransfer.files[0]);
+});
+
+loadWasm();
+</script>
+</body>
+</html>

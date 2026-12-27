@@ -1,0 +1,10 @@
+[package]
+name = "legacyfmtrs-core"
+description = "Zero-dependency pure-Rust FLV, AVI, ASF, and NUT container core engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[dependencies]
