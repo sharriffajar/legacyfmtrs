@@ -270,7 +270,9 @@ pub fn parse_video_header(data: &[u8]) -> Result<FlvVideoHeader> {
         let mut payload_offset = 5;
         let mut cts = 0i32;
 
-        if packet_type == EX_PACKET_CODED_FRAMES && (&fourcc == b"hvc1" || &fourcc == b"avc1") {
+        if packet_type == EX_PACKET_CODED_FRAMES
+            && (&fourcc == b"hvc1" || &fourcc == b"avc1" || &fourcc == b"vvc1")
+        {
             if data.len() < 8 {
                 return Err(Error::Truncated {
                     context: "enhanced flv composition time",
@@ -438,145 +440,320 @@ pub fn parse_aac_audio_specific_config(data: &[u8]) -> Option<(u32, u16)> {
     Some((sample_rate, channels))
 }
 
-/// Parses an FLV file from memory using the provided safety limits.
-pub fn parse_flv<'a>(data: &'a [u8], limits: &Limits) -> Result<FlvFile<'a>> {
-    let mut r = Reader::new(data);
-    let sig = r.read_bytes(3, "flv signature")?;
-    if sig != FLV_SIGNATURE {
-        return Err(Error::InvalidSignature("expected FLV"));
-    }
-    let version = r.read_u8("flv version")?;
-    let flags = r.read_u8("flv flags")?;
-    let data_offset = r.read_u32_be("flv data_offset")?;
-    if data_offset < 9 {
-        return Err(Error::Malformed("FLV data offset < 9"));
-    }
-    let data_offset_usize = data_offset as usize;
-    if data_offset_usize > data.len() {
-        return Err(Error::Truncated {
-            context: "flv header extension",
-            needed: data_offset_usize,
-            available: data.len(),
-        });
-    }
-    r.seek(data_offset_usize)?;
+/// Zero-allocation iterator over FLV tags following the header and `PreviousTagSize0`.
+pub struct FlvTagIter<'a> {
+    r: Reader<'a>,
+    strict_prev_tag_size: bool,
+    done: bool,
+    warnings: Vec<String>,
+}
 
-    let header = FlvHeader {
-        version,
-        has_audio: (flags & FLV_FLAG_AUDIO) != 0,
-        has_video: (flags & FLV_FLAG_VIDEO) != 0,
-        data_offset,
-    };
-
-    let mut warnings = Vec::new();
-    let prev0 = r.read_u32_be("flv PreviousTagSize0")?;
-    if prev0 != 0 {
-        if limits.strict_prev_tag_size {
-            return Err(Error::PrevTagSizeMismatch {
-                expected: 0,
-                actual: prev0,
+impl<'a> FlvTagIter<'a> {
+    /// Creates a tag iterator positioned at the first FLV tag after the header and `PreviousTagSize0`.
+    pub fn new(data: &'a [u8], limits: &Limits) -> Result<(FlvHeader, Self)> {
+        let mut r = Reader::new(data);
+        let sig = r.read_bytes(3, "flv signature")?;
+        if sig != FLV_SIGNATURE {
+            return Err(Error::InvalidSignature("expected FLV"));
+        }
+        let version = r.read_u8("flv version")?;
+        let flags = r.read_u8("flv flags")?;
+        let data_offset = r.read_u32_be("flv data_offset")?;
+        if data_offset < 9 {
+            return Err(Error::Malformed("FLV data offset < 9"));
+        }
+        let data_offset_usize = data_offset as usize;
+        if data_offset_usize > data.len() {
+            return Err(Error::Truncated {
+                context: "flv header extension",
+                needed: data_offset_usize,
+                available: data.len(),
             });
         }
-        warnings.push(format!("PreviousTagSize0 expected 0, got {prev0}"));
+        r.seek(data_offset_usize)?;
+
+        let header = FlvHeader {
+            version,
+            has_audio: (flags & FLV_FLAG_AUDIO) != 0,
+            has_video: (flags & FLV_FLAG_VIDEO) != 0,
+            data_offset,
+        };
+
+        let mut warnings = Vec::new();
+        let prev0 = r.read_u32_be("flv PreviousTagSize0")?;
+        if prev0 != 0 {
+            if limits.strict_prev_tag_size {
+                return Err(Error::PrevTagSizeMismatch {
+                    expected: 0,
+                    actual: prev0,
+                });
+            }
+            warnings.push(format!("PreviousTagSize0 expected 0, got {prev0}"));
+        }
+
+        Ok((
+            header,
+            Self {
+                r,
+                strict_prev_tag_size: limits.strict_prev_tag_size,
+                done: false,
+                warnings,
+            },
+        ))
     }
 
-    let mut tags = Vec::new();
-    let mut metadata = Vec::new();
-    let mut video_header_sample: Option<FlvVideoHeader> = None;
-    let mut audio_header_sample: Option<FlvAudioHeader> = None;
-    let mut aac_config: Option<(u32, u16)> = None;
+    /// Consumes any warnings accumulated during iteration.
+    pub fn take_warnings(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.warnings)
+    }
+}
 
-    while r.remaining() > 0 {
-        if r.remaining() < 11 {
-            warnings.push(format!(
+impl<'a> Iterator for FlvTagIter<'a> {
+    type Item = Result<FlvTag<'a>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done || self.r.remaining() == 0 {
+            return None;
+        }
+        if self.r.remaining() < 11 {
+            self.warnings.push(format!(
                 "trailing {} bytes after last FLV tag",
-                r.remaining()
+                self.r.remaining()
             ));
-            break;
+            self.done = true;
+            return None;
         }
-        if tags.len() >= limits.max_packets {
-            return Err(Error::LimitExceeded("max_packets exceeded in FLV"));
-        }
-        let offset = r.pos();
-        let tag_type = r.read_u8("flv tag type")? & 0x1F;
-        let data_size = r.read_u24_be("flv tag data_size")?;
-        let ts_low = r.read_u24_be("flv tag timestamp")?;
-        let ts_ext = r.read_u8("flv tag timestamp_ext")?;
+        let offset = self.r.pos();
+        let tag_type = match self.r.read_u8("flv tag type") {
+            Ok(v) => v & 0x1F,
+            Err(e) => {
+                self.done = true;
+                return Some(Err(e));
+            }
+        };
+        let data_size = match self.r.read_u24_be("flv tag data_size") {
+            Ok(v) => v,
+            Err(e) => {
+                self.done = true;
+                return Some(Err(e));
+            }
+        };
+        let ts_low = match self.r.read_u24_be("flv tag timestamp") {
+            Ok(v) => v,
+            Err(e) => {
+                self.done = true;
+                return Some(Err(e));
+            }
+        };
+        let ts_ext = match self.r.read_u8("flv tag timestamp_ext") {
+            Ok(v) => v,
+            Err(e) => {
+                self.done = true;
+                return Some(Err(e));
+            }
+        };
         let timestamp = (u32::from(ts_ext) << 24) | ts_low;
-        let stream_id = r.read_u24_be("flv tag stream_id")?;
+        let stream_id = match self.r.read_u24_be("flv tag stream_id") {
+            Ok(v) => v,
+            Err(e) => {
+                self.done = true;
+                return Some(Err(e));
+            }
+        };
 
         let ds_usize = data_size as usize;
-        if r.remaining() < ds_usize {
-            warnings.push(format!(
+        if self.r.remaining() < ds_usize {
+            self.warnings.push(format!(
                 "truncated FLV tag at offset {offset}: needed {ds_usize} bytes, {} available",
-                r.remaining()
+                self.r.remaining()
             ));
-            break;
+            self.done = true;
+            return None;
         }
-        let payload = r.read_bytes(ds_usize, "flv tag payload")?;
+        let payload = match self.r.read_bytes(ds_usize, "flv tag payload") {
+            Ok(p) => p,
+            Err(e) => {
+                self.done = true;
+                return Some(Err(e));
+            }
+        };
 
-        if r.remaining() < 4 {
-            warnings.push(format!(
+        if self.r.remaining() < 4 {
+            self.warnings.push(format!(
                 "missing PreviousTagSize for tag at offset {offset}"
             ));
-            tags.push(FlvTag {
+            self.done = true;
+            return Some(Ok(FlvTag {
                 tag_type,
                 data_size,
                 timestamp,
                 stream_id,
                 offset,
                 data: payload,
-            });
-            break;
+            }));
         }
-        let prev_tag_size = r.read_u32_be("flv PreviousTagSize")?;
-        let expected_prev = data_size
-            .checked_add(11)
-            .ok_or(Error::Overflow("flv PreviousTagSize"))?;
+        let prev_tag_size = match self.r.read_u32_be("flv PreviousTagSize") {
+            Ok(v) => v,
+            Err(e) => {
+                self.done = true;
+                return Some(Err(e));
+            }
+        };
+        let expected_prev = match data_size.checked_add(11) {
+            Some(v) => v,
+            None => {
+                self.done = true;
+                return Some(Err(Error::Overflow("flv PreviousTagSize")));
+            }
+        };
         if prev_tag_size != expected_prev {
-            if limits.strict_prev_tag_size {
-                return Err(Error::PrevTagSizeMismatch {
+            if self.strict_prev_tag_size {
+                self.done = true;
+                return Some(Err(Error::PrevTagSizeMismatch {
                     expected: expected_prev,
                     actual: prev_tag_size,
-                });
+                }));
             }
-            warnings.push(format!(
+            self.warnings.push(format!(
                 "PreviousTagSize mismatch at offset {offset}: expected {expected_prev}, got {prev_tag_size}"
             ));
         }
 
-        if tag_type == TAG_SCRIPT && metadata.is_empty() {
-            match parse_script_metadata(payload, limits) {
-                Ok(entries) => metadata = entries,
-                Err(e) => warnings.push(format!("AMF0 metadata warning: {e}")),
-            }
-        } else if tag_type == TAG_VIDEO && video_header_sample.is_none() {
-            if let Ok(vh) = parse_video_header(payload) {
-                video_header_sample = Some(vh);
-            }
-        } else if tag_type == TAG_AUDIO {
-            if let Ok(ah) = parse_audio_header(payload) {
-                if ah.aac_packet_type == Some(0)
-                    && aac_config.is_none()
-                    && payload.len() > ah.payload_offset
-                {
-                    aac_config = parse_aac_audio_specific_config(&payload[ah.payload_offset..]);
-                }
-                if audio_header_sample.is_none() {
-                    audio_header_sample = Some(ah);
-                }
-            }
-        }
-
-        tags.push(FlvTag {
+        Some(Ok(FlvTag {
             tag_type,
             data_size,
             timestamp,
             stream_id,
             offset,
             data: payload,
-        });
+        }))
     }
+}
+
+/// Inspects an FLV file in a single zero-alloc pass over tags (no `Vec<FlvTag>` allocation).
+pub fn inspect_flv(data: &[u8], limits: &Limits) -> Result<ContainerInfo> {
+    let (_header, mut iter) = FlvTagIter::new(data, limits)?;
+    let mut metadata = Vec::new();
+    let mut video_header_sample: Option<FlvVideoHeader> = None;
+    let mut audio_header_sample: Option<FlvAudioHeader> = None;
+    let mut aac_config: Option<(u32, u16)> = None;
+    let mut warnings = Vec::new();
+    let mut packet_count = 0u64;
+    let mut keyframe_count = 0u64;
+    let mut max_ts = 0u32;
+
+    for (tag_count, tag_res) in (&mut iter).enumerate() {
+        if tag_count >= limits.max_packets {
+            return Err(Error::LimitExceeded("max_packets exceeded in FLV"));
+        }
+        let tag = tag_res?;
+
+        match tag.tag_type {
+            TAG_VIDEO => {
+                packet_count += 1;
+                if tag.timestamp > max_ts {
+                    max_ts = tag.timestamp;
+                }
+                if !tag.data.is_empty() {
+                    let ft = (tag.data[0] >> 4) & 0x07;
+                    if ft == 1 || ft == 4 {
+                        keyframe_count += 1;
+                    }
+                }
+                if video_header_sample.is_none() {
+                    if let Ok(vh) = parse_video_header(tag.data) {
+                        video_header_sample = Some(vh);
+                    }
+                }
+            }
+            TAG_AUDIO => {
+                packet_count += 1;
+                if tag.timestamp > max_ts {
+                    max_ts = tag.timestamp;
+                }
+                if audio_header_sample.is_none() || aac_config.is_none() {
+                    if let Ok(ah) = parse_audio_header(tag.data) {
+                        if ah.aac_packet_type == Some(0)
+                            && aac_config.is_none()
+                            && tag.data.len() > ah.payload_offset
+                        {
+                            aac_config =
+                                parse_aac_audio_specific_config(&tag.data[ah.payload_offset..]);
+                        }
+                        if audio_header_sample.is_none() {
+                            audio_header_sample = Some(ah);
+                        }
+                    }
+                }
+            }
+            TAG_SCRIPT if metadata.is_empty() => match parse_script_metadata(tag.data, limits) {
+                Ok(entries) => metadata = entries,
+                Err(e) => warnings.push(format!("AMF0 metadata warning: {e}")),
+            },
+            _ => {}
+        }
+    }
+
+    let mut all_warnings = iter.take_warnings();
+    all_warnings.append(&mut warnings);
+
+    Ok(build_container_info(
+        data.len(),
+        metadata,
+        video_header_sample.as_ref(),
+        audio_header_sample.as_ref(),
+        aac_config,
+        packet_count,
+        keyframe_count,
+        max_ts,
+        all_warnings,
+    ))
+}
+
+/// Parses an FLV file from memory using the provided safety limits.
+pub fn parse_flv<'a>(data: &'a [u8], limits: &Limits) -> Result<FlvFile<'a>> {
+    let (header, mut iter) = FlvTagIter::new(data, limits)?;
+    let mut tags = Vec::new();
+    let mut metadata = Vec::new();
+    let mut video_header_sample: Option<FlvVideoHeader> = None;
+    let mut audio_header_sample: Option<FlvAudioHeader> = None;
+    let mut aac_config: Option<(u32, u16)> = None;
+    let mut extra_warnings = Vec::new();
+
+    for tag_res in &mut iter {
+        if tags.len() >= limits.max_packets {
+            return Err(Error::LimitExceeded("max_packets exceeded in FLV"));
+        }
+        let tag = tag_res?;
+        if tag.tag_type == TAG_SCRIPT && metadata.is_empty() {
+            match parse_script_metadata(tag.data, limits) {
+                Ok(entries) => metadata = entries,
+                Err(e) => extra_warnings.push(format!("AMF0 metadata warning: {e}")),
+            }
+        } else if tag.tag_type == TAG_VIDEO && video_header_sample.is_none() {
+            if let Ok(vh) = parse_video_header(tag.data) {
+                video_header_sample = Some(vh);
+            }
+        } else if tag.tag_type == TAG_AUDIO
+            && (audio_header_sample.is_none() || aac_config.is_none())
+        {
+            if let Ok(ah) = parse_audio_header(tag.data) {
+                if ah.aac_packet_type == Some(0)
+                    && aac_config.is_none()
+                    && tag.data.len() > ah.payload_offset
+                {
+                    aac_config = parse_aac_audio_specific_config(&tag.data[ah.payload_offset..]);
+                }
+                if audio_header_sample.is_none() {
+                    audio_header_sample = Some(ah);
+                }
+            }
+        }
+        tags.push(tag);
+    }
+
+    let mut warnings = iter.take_warnings();
+    warnings.append(&mut extra_warnings);
 
     Ok(FlvFile {
         header,
@@ -591,6 +768,49 @@ pub fn parse_flv<'a>(data: &'a [u8], limits: &Limits) -> Result<FlvFile<'a>> {
 
 /// Converts a parsed `FlvFile` into the unified `ContainerInfo` summary.
 pub fn to_container_info(flv: &FlvFile<'_>, file_size: usize) -> ContainerInfo {
+    let mut packet_count = 0u64;
+    let mut keyframe_count = 0u64;
+    let mut max_ts = 0u32;
+    for tag in &flv.tags {
+        if tag.tag_type == TAG_VIDEO || tag.tag_type == TAG_AUDIO {
+            packet_count += 1;
+            if tag.timestamp > max_ts {
+                max_ts = tag.timestamp;
+            }
+            if tag.tag_type == TAG_VIDEO && !tag.data.is_empty() {
+                let ft = (tag.data[0] >> 4) & 0x07;
+                if ft == 1 || ft == 4 {
+                    keyframe_count += 1;
+                }
+            }
+        }
+    }
+
+    build_container_info(
+        file_size,
+        flv.metadata.clone(),
+        flv.video_header_sample.as_ref(),
+        flv.audio_header_sample.as_ref(),
+        flv.aac_config,
+        packet_count,
+        keyframe_count,
+        max_ts,
+        flv.warnings.clone(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_container_info(
+    file_size: usize,
+    metadata: Vec<(String, MetadataValue)>,
+    video_header_sample: Option<&FlvVideoHeader>,
+    audio_header_sample: Option<&FlvAudioHeader>,
+    aac_config: Option<(u32, u16)>,
+    packet_count: u64,
+    keyframe_count: u64,
+    max_ts: u32,
+    warnings: Vec<String>,
+) -> ContainerInfo {
     let mut tracks = Vec::new();
     let mut meta_duration: Option<f64> = None;
     let mut meta_width: Option<u32> = None;
@@ -601,7 +821,7 @@ pub fn to_container_info(flv: &FlvFile<'_>, file_size: usize) -> ContainerInfo {
     let mut meta_sr: Option<u32> = None;
     let mut meta_ch: Option<u16> = None;
 
-    for (k, v) in &flv.metadata {
+    for (k, v) in &metadata {
         match k.as_str() {
             "duration" => meta_duration = v.as_f64().filter(|d| *d >= 0.0 && d.is_finite()),
             "width" => meta_width = v.as_f64().filter(|x| *x >= 0.0).map(|x| x as u32),
@@ -626,7 +846,7 @@ pub fn to_container_info(flv: &FlvFile<'_>, file_size: usize) -> ContainerInfo {
     }
 
     let mut next_idx = 0u32;
-    if let Some(vh) = &flv.video_header_sample {
+    if let Some(vh) = video_header_sample {
         tracks.push(TrackInfo {
             index: next_idx,
             kind: StreamKind::Video,
@@ -642,8 +862,8 @@ pub fn to_container_info(flv: &FlvFile<'_>, file_size: usize) -> ContainerInfo {
         });
         next_idx += 1;
     }
-    if let Some(ah) = &flv.audio_header_sample {
-        let (sr, ch) = flv.aac_config.map(|(s, c)| (Some(s), Some(c))).unwrap_or((
+    if let Some(ah) = audio_header_sample {
+        let (sr, ch) = aac_config.map(|(s, c)| (Some(s), Some(c))).unwrap_or((
             meta_sr.or(Some(ah.sample_rate)),
             meta_ch.or(Some(ah.channels)),
         ));
@@ -662,25 +882,6 @@ pub fn to_container_info(flv: &FlvFile<'_>, file_size: usize) -> ContainerInfo {
         });
     }
 
-    let mut packet_count = 0u64;
-    let mut keyframe_count = 0u64;
-    let mut max_ts = 0u32;
-    for tag in &flv.tags {
-        if tag.tag_type == TAG_VIDEO || tag.tag_type == TAG_AUDIO {
-            packet_count += 1;
-            if tag.timestamp > max_ts {
-                max_ts = tag.timestamp;
-            }
-            if tag.tag_type == TAG_VIDEO {
-                if let Ok(vh) = parse_video_header(tag.data) {
-                    if vh.frame_type.is_keyframe() {
-                        keyframe_count += 1;
-                    }
-                }
-            }
-        }
-    }
-
     let duration_ms = meta_duration.map(|d| d * 1000.0).or_else(|| {
         if max_ts > 0 {
             Some(f64::from(max_ts))
@@ -696,8 +897,8 @@ pub fn to_container_info(flv: &FlvFile<'_>, file_size: usize) -> ContainerInfo {
         tracks,
         packet_count,
         keyframe_count,
-        metadata: flv.metadata.clone(),
-        warnings: flv.warnings.clone(),
+        metadata,
+        warnings,
     }
 }
 
@@ -917,7 +1118,7 @@ impl FlvMuxer {
         self.write_tag(TAG_SCRIPT, 0, payload.as_slice())
     }
 
-    /// Writes a standard H.264/AVC video tag.
+    /// Writes a standard H.264/AVC video tag without intermediate buffer allocation.
     pub fn write_avc_tag(
         &mut self,
         timestamp_ms: u32,
@@ -926,20 +1127,33 @@ impl FlvMuxer {
         avc_packet_type: u8,
         data: &[u8],
     ) -> Result<()> {
-        let mut payload = Writer::with_capacity(5 + data.len());
+        let total_len = data
+            .len()
+            .checked_add(5)
+            .ok_or(Error::InvalidInput("FLV tag payload exceeds 24-bit max"))?;
+        if total_len > 0x00FF_FFFF {
+            return Err(Error::InvalidInput("FLV tag payload exceeds 24-bit max"));
+        }
+        let data_size = total_len as u32;
         let ft = if is_keyframe {
             VideoFrameType::KeyFrame.to_raw()
         } else {
             VideoFrameType::InterFrame.to_raw()
         };
-        payload.write_u8((ft << 4) | 7);
-        payload.write_u8(avc_packet_type);
-        payload.write_i24_be(composition_time_ms);
-        payload.write_bytes(data);
-        self.write_tag(TAG_VIDEO, timestamp_ms, payload.as_slice())
+        self.w.write_u8(TAG_VIDEO);
+        self.w.write_u24_be(data_size);
+        self.w.write_u24_be(timestamp_ms & 0x00FF_FFFF);
+        self.w.write_u8(((timestamp_ms >> 24) & 0xFF) as u8);
+        self.w.write_u24_be(0);
+        self.w.write_u8((ft << 4) | 7);
+        self.w.write_u8(avc_packet_type);
+        self.w.write_i24_be(composition_time_ms);
+        self.w.write_bytes(data);
+        self.w.write_u32_be(data_size + 11);
+        Ok(())
     }
 
-    /// Writes an Enhanced FLV video tag (e.g., `hvc1`, `av01`, `vp09`).
+    /// Writes an Enhanced FLV video tag (e.g., `hvc1`, `av01`, `vp09`, `vvc1`) without intermediate allocation.
     pub fn write_enhanced_video_tag(
         &mut self,
         timestamp_ms: u32,
@@ -949,22 +1163,39 @@ impl FlvMuxer {
         composition_time_ms: Option<i32>,
         data: &[u8],
     ) -> Result<()> {
-        let mut payload = Writer::with_capacity(8 + data.len());
+        let has_cts = packet_type == EX_PACKET_CODED_FRAMES
+            && (&fourcc == b"hvc1" || &fourcc == b"avc1" || &fourcc == b"vvc1");
+        let hdr_len = if has_cts { 8 } else { 5 };
+        let total_len = data
+            .len()
+            .checked_add(hdr_len)
+            .ok_or(Error::InvalidInput("FLV tag payload exceeds 24-bit max"))?;
+        if total_len > 0x00FF_FFFF {
+            return Err(Error::InvalidInput("FLV tag payload exceeds 24-bit max"));
+        }
+        let data_size = total_len as u32;
         let ft = if is_keyframe {
             VideoFrameType::KeyFrame.to_raw()
         } else {
             VideoFrameType::InterFrame.to_raw()
         };
-        payload.write_u8(0x80 | ((ft & 0x07) << 4) | (packet_type & 0x0F));
-        payload.write_fourcc(&fourcc);
-        if packet_type == EX_PACKET_CODED_FRAMES && (&fourcc == b"hvc1" || &fourcc == b"avc1") {
-            payload.write_i24_be(composition_time_ms.unwrap_or(0));
+        self.w.write_u8(TAG_VIDEO);
+        self.w.write_u24_be(data_size);
+        self.w.write_u24_be(timestamp_ms & 0x00FF_FFFF);
+        self.w.write_u8(((timestamp_ms >> 24) & 0xFF) as u8);
+        self.w.write_u24_be(0);
+        self.w
+            .write_u8(0x80 | ((ft & 0x07) << 4) | (packet_type & 0x0F));
+        self.w.write_fourcc(&fourcc);
+        if has_cts {
+            self.w.write_i24_be(composition_time_ms.unwrap_or(0));
         }
-        payload.write_bytes(data);
-        self.write_tag(TAG_VIDEO, timestamp_ms, payload.as_slice())
+        self.w.write_bytes(data);
+        self.w.write_u32_be(data_size + 11);
+        Ok(())
     }
 
-    /// Writes an AAC audio tag.
+    /// Writes an AAC audio tag without intermediate buffer allocation.
     pub fn write_aac_tag(
         &mut self,
         timestamp_ms: u32,
@@ -972,13 +1203,27 @@ impl FlvMuxer {
         stereo: bool,
         data: &[u8],
     ) -> Result<()> {
-        let mut payload = Writer::with_capacity(2 + data.len());
+        let total_len = data
+            .len()
+            .checked_add(2)
+            .ok_or(Error::InvalidInput("FLV tag payload exceeds 24-bit max"))?;
+        if total_len > 0x00FF_FFFF {
+            return Err(Error::InvalidInput("FLV tag payload exceeds 24-bit max"));
+        }
+        let data_size = total_len as u32;
         let sound_type = u8::from(stereo);
+        self.w.write_u8(TAG_AUDIO);
+        self.w.write_u24_be(data_size);
+        self.w.write_u24_be(timestamp_ms & 0x00FF_FFFF);
+        self.w.write_u8(((timestamp_ms >> 24) & 0xFF) as u8);
+        self.w.write_u24_be(0);
         // AAC is always flagged as 44kHz (3), 16-bit (1) in FLV tag header.
-        payload.write_u8((10 << 4) | (3 << 2) | (1 << 1) | sound_type);
-        payload.write_u8(aac_packet_type);
-        payload.write_bytes(data);
-        self.write_tag(TAG_AUDIO, timestamp_ms, payload.as_slice())
+        self.w
+            .write_u8((10 << 4) | (3 << 2) | (1 << 1) | sound_type);
+        self.w.write_u8(aac_packet_type);
+        self.w.write_bytes(data);
+        self.w.write_u32_be(data_size + 11);
+        Ok(())
     }
 
     /// Consumes the muxer and returns the finished FLV bytes.

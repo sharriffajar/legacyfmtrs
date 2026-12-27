@@ -35,10 +35,7 @@ pub fn inspect(data: &[u8]) -> Result<ContainerInfo> {
 /// Auto-detects and inspects a container using explicit safety limits.
 pub fn inspect_with_limits(data: &[u8], limits: &Limits) -> Result<ContainerInfo> {
     match detect_format(data) {
-        Some(ContainerFormat::Flv) => {
-            let flv = flv::parse_flv(data, limits)?;
-            Ok(flv::to_container_info(&flv, data.len()))
-        }
+        Some(ContainerFormat::Flv) => flv::inspect_flv(data, limits),
         Some(ContainerFormat::Avi) => {
             let avi = avi::parse_avi(data, limits)?;
             Ok(avi::to_container_info(&avi, data.len()))

@@ -190,7 +190,9 @@ pub fn parse_avi<'a>(data: &'a [u8], limits: &Limits) -> Result<AviFile<'a>> {
             .push("RIFF size exceeds file length".to_string());
     }
     let mut body = Reader::new(&data[12..container_end]);
-    parse_avi_chunks(&mut body, 12, limits, 0, &mut avi)?;
+    let mut movi_span: Option<(usize, usize)> = None;
+    parse_avi_chunks(&mut body, 12, limits, 0, &mut movi_span, &mut avi)?;
+    verify_idx1(&mut avi, movi_span, data.len());
     Ok(avi)
 }
 
@@ -199,6 +201,7 @@ fn parse_avi_chunks<'a>(
     base_offset: usize,
     limits: &Limits,
     depth: usize,
+    movi_span: &mut Option<(usize, usize)>,
     avi: &mut AviFile<'a>,
 ) -> Result<()> {
     if depth > limits.max_depth {
@@ -230,9 +233,14 @@ fn parse_avi_chunks<'a>(
             let list_base = chunk_pos + 12;
             match &list_type {
                 b"hdrl" => parse_hdrl(&mut list_r, limits, depth + 1, avi)?,
-                b"movi" => parse_movi(&mut list_r, list_base, limits, depth + 1, avi)?,
+                b"movi" => {
+                    if movi_span.is_none() {
+                        *movi_span = Some((chunk_pos + 8, payload.len()));
+                    }
+                    parse_movi(&mut list_r, list_base, limits, depth + 1, avi)?;
+                }
                 b"INFO" => parse_info(&mut list_r, limits, avi)?,
-                _ => parse_avi_chunks(&mut list_r, list_base, limits, depth + 1, avi)?,
+                _ => parse_avi_chunks(&mut list_r, list_base, limits, depth + 1, movi_span, avi)?,
             }
         } else if &ckid == b"idx1" {
             parse_idx1(payload, limits, avi)?;
@@ -258,7 +266,14 @@ fn parse_hdrl(
         if (raw_size & 1) != 0 && r.remaining() > 0 {
             r.skip(1, "hdrl pad")?;
         }
-        if &ckid == b"avih" && payload.len() >= 40 {
+        if &ckid == b"avih" {
+            if payload.len() < 40 {
+                avi.warnings.push(format!(
+                    "malformed AVI avih chunk size: {} bytes (expected >= 40)",
+                    payload.len()
+                ));
+                continue;
+            }
             let mut hr = Reader::new(payload);
             avi.main_header = Some(AviMainHeader {
                 micro_sec_per_frame: hr.read_u32_le("avih us_per_frame")?,
@@ -277,7 +292,7 @@ fn parse_hdrl(
                 return Err(Error::LimitExceeded("AVI max_streams exceeded"));
             }
             let mut sr = Reader::new(&payload[4..]);
-            if let Some(stream) = parse_strl(&mut sr, avi.streams.len() as u32, limits)? {
+            if let Some(stream) = parse_strl(&mut sr, avi.streams.len() as u32, limits, avi)? {
                 avi.streams.push(stream);
             }
         }
@@ -285,7 +300,12 @@ fn parse_hdrl(
     Ok(())
 }
 
-fn parse_strl(r: &mut Reader<'_>, index: u32, limits: &Limits) -> Result<Option<AviStream>> {
+fn parse_strl(
+    r: &mut Reader<'_>,
+    index: u32,
+    limits: &Limits,
+    avi: &mut AviFile<'_>,
+) -> Result<Option<AviStream>> {
     let mut header: Option<AviStreamHeader> = None;
     let mut format: Option<AviStreamFormat> = None;
     let mut name: Option<String> = None;
@@ -298,7 +318,14 @@ fn parse_strl(r: &mut Reader<'_>, index: u32, limits: &Limits) -> Result<Option<
         if (raw_size & 1) != 0 && r.remaining() > 0 {
             r.skip(1, "strl pad")?;
         }
-        if &ckid == b"strh" && payload.len() >= 48 {
+        if &ckid == b"strh" {
+            if payload.len() < 48 {
+                avi.warnings.push(format!(
+                    "malformed AVI strh chunk size: {} bytes (expected >= 48)",
+                    payload.len()
+                ));
+                continue;
+            }
             let mut hr = Reader::new(payload);
             header = Some(AviStreamHeader {
                 fcc_type: hr.read_fourcc("strh fcc_type")?,
@@ -317,12 +344,22 @@ fn parse_strl(r: &mut Reader<'_>, index: u32, limits: &Limits) -> Result<Option<
             });
         } else if &ckid == b"strf" {
             let fcc_type = header.as_ref().map(|h| &h.fcc_type);
-            if fcc_type == Some(b"vids") && payload.len() >= 40 {
-                if let Ok(bih) = parse_bitmap_info_header(payload) {
+            if fcc_type == Some(b"vids") {
+                if payload.len() < 40 {
+                    avi.warnings.push(format!(
+                        "malformed AVI video strf size: {} bytes (expected >= 40)",
+                        payload.len()
+                    ));
+                } else if let Ok(bih) = parse_bitmap_info_header(payload) {
                     format = Some(AviStreamFormat::Video(bih));
                 }
-            } else if fcc_type == Some(b"auds") && payload.len() >= 16 {
-                if let Ok(wf) = parse_wave_format_ex(payload, limits.max_blob_bytes) {
+            } else if fcc_type == Some(b"auds") {
+                if payload.len() < 16 {
+                    avi.warnings.push(format!(
+                        "malformed AVI audio strf size: {} bytes (expected >= 16)",
+                        payload.len()
+                    ));
+                } else if let Ok(wf) = parse_wave_format_ex(payload, limits.max_blob_bytes) {
                     format = Some(AviStreamFormat::Audio(wf));
                 }
             } else {
@@ -431,7 +468,46 @@ fn parse_idx1(payload: &[u8], limits: &Limits, avi: &mut AviFile<'_>) -> Result<
             size: r.read_u32_le("idx1 size")?,
         });
     }
+    if r.remaining() > 0 {
+        avi.warnings.push(format!(
+            "trailing {} bytes in AVI idx1 chunk",
+            r.remaining()
+        ));
+    }
     Ok(())
+}
+
+fn verify_idx1(avi: &mut AviFile<'_>, movi_span: Option<(usize, usize)>, file_len: usize) {
+    if avi.index.is_empty() {
+        return;
+    }
+    let Some((movi_start, movi_len)) = movi_span else {
+        avi.warnings
+            .push("AVI idx1 present without movi LIST".to_string());
+        return;
+    };
+    let mut out_of_bounds = 0usize;
+    let file_len_u64 = file_len as u64;
+    let movi_start_u64 = movi_start as u64;
+    let movi_end_u64 = movi_start_u64.saturating_add(movi_len as u64);
+
+    for entry in &avi.index {
+        let off = u64::from(entry.offset);
+        let sz = u64::from(entry.size);
+        let rel_end = movi_start_u64.saturating_add(off).saturating_add(sz);
+        let abs_end = off.saturating_add(sz);
+        let valid_rel = rel_end <= movi_end_u64 && rel_end <= file_len_u64;
+        let valid_abs = abs_end <= file_len_u64;
+        if !valid_rel && !valid_abs {
+            out_of_bounds += 1;
+        }
+    }
+    if out_of_bounds > 0 {
+        avi.warnings.push(format!(
+            "AVI idx1 has {out_of_bounds} out-of-bounds entr{}",
+            if out_of_bounds == 1 { "y" } else { "ies" }
+        ));
+    }
 }
 
 fn audio_codec_from_tag(tag: u16) -> String {

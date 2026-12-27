@@ -160,8 +160,8 @@ pub fn parse_asf(data: &[u8], limits: &Limits) -> Result<AsfFile> {
         warnings: Vec::new(),
     };
 
-    let header_end = (header_size as usize).min(data.len());
-    if (header_size as usize) > data.len() {
+    let header_end = header_size.min(data.len() as u64) as usize;
+    if header_size > data.len() as u64 {
         asf.warnings
             .push("ASF header size exceeds file length".to_string());
     }
@@ -169,7 +169,14 @@ pub fn parse_asf(data: &[u8], limits: &Limits) -> Result<AsfFile> {
     let mut child_r = Reader::new(&data[30..header_end]);
     let max_objs = header_object_count.min(limits.max_objects as u32);
     for _ in 0..max_objs {
+        if child_r.remaining() == 0 {
+            break;
+        }
         if child_r.remaining() < 24 {
+            asf.warnings.push(format!(
+                "truncated ASF object header: {} bytes remaining",
+                child_r.remaining()
+            ));
             break;
         }
         let guid = Guid(child_r.read_guid("asf object guid")?);
@@ -179,8 +186,8 @@ pub fn parse_asf(data: &[u8], limits: &Limits) -> Result<AsfFile> {
                 .push("ASF child object size < 24; stopping header scan".to_string());
             break;
         }
-        let payload_size = (obj_size - 24) as usize;
-        let clamped = payload_size.min(child_r.remaining());
+        let payload_size = obj_size - 24;
+        let clamped = payload_size.min(child_r.remaining() as u64) as usize;
         let payload = child_r.read_bytes(clamped, "asf object payload")?;
 
         if guid == GUID_FILE_PROPERTIES {
@@ -190,11 +197,6 @@ pub fn parse_asf(data: &[u8], limits: &Limits) -> Result<AsfFile> {
                 return Err(Error::LimitExceeded("ASF max_streams exceeded"));
             }
             if let Ok(sp) = parse_stream_properties(payload, limits) {
-                asf.data_packets_count = asf
-                    .file_properties
-                    .as_ref()
-                    .map(|fp| fp.data_packets_count)
-                    .unwrap_or(0);
                 asf.streams.push(sp);
             }
         } else if guid == GUID_CONTENT_DESCRIPTION {
@@ -203,7 +205,7 @@ pub fn parse_asf(data: &[u8], limits: &Limits) -> Result<AsfFile> {
             parse_codec_list(payload, limits, &mut asf);
         }
 
-        if clamped < payload_size {
+        if (clamped as u64) < payload_size {
             asf.warnings
                 .push(format!("truncated ASF object {}", guid.format_canonical()));
             break;
@@ -211,11 +213,13 @@ pub fn parse_asf(data: &[u8], limits: &Limits) -> Result<AsfFile> {
     }
 
     // Peek at Data Object immediately following header if present.
-    if header_end + 50 <= data.len() && data[header_end..header_end + 16] == GUID_DATA.0 {
-        let mut dr = Reader::new(&data[header_end + 40..header_end + 48]);
-        if let Ok(pkts) = dr.read_u64_le("asf data packets count") {
-            if pkts > 0 {
-                asf.data_packets_count = pkts;
+    if let Some(data_peek_end) = header_end.checked_add(50) {
+        if data_peek_end <= data.len() && data[header_end..header_end + 16] == GUID_DATA.0 {
+            let mut dr = Reader::new(&data[header_end + 40..header_end + 48]);
+            if let Ok(pkts) = dr.read_u64_le("asf data packets count") {
+                if pkts > 0 {
+                    asf.data_packets_count = pkts;
+                }
             }
         }
     }

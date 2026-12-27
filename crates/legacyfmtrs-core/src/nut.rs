@@ -81,15 +81,46 @@ pub fn probe(data: &[u8]) -> bool {
     data.len() >= NUT_FILE_ID.len() && &data[..NUT_FILE_ID.len()] == NUT_FILE_ID
 }
 
+/// Compile-time Boyer-Moore-Horspool 8-byte skip table for all 5 NUT startcodes.
+///
+/// For any byte `b`, `NUT_BMH_SKIP[b]` is the minimum shift distance `7 - j`
+/// across positions `j in 0..7` of all five 8-byte startcodes, or `8` if `b`
+/// does not appear in the first 7 bytes of any startcode. This guarantees a
+/// valid startcode can never be skipped.
+const NUT_BMH_SKIP: [u8; 256] = {
+    let patterns: [[u8; 8]; 5] = [
+        MAIN_STARTCODE.to_be_bytes(),
+        STREAM_STARTCODE.to_be_bytes(),
+        SYNCPOINT_STARTCODE.to_be_bytes(),
+        INDEX_STARTCODE.to_be_bytes(),
+        INFO_STARTCODE.to_be_bytes(),
+    ];
+    let mut table = [8u8; 256];
+    let mut p = 0;
+    while p < patterns.len() {
+        let mut j = 0;
+        while j < 7 {
+            let b = patterns[p][j] as usize;
+            let shift = (7 - j) as u8;
+            if shift < table[b] {
+                table[b] = shift;
+            }
+            j += 1;
+        }
+        p += 1;
+    }
+    table
+};
+
 /// Reads a NUT unsigned variable-length integer (`v`).
 pub fn read_v(r: &mut Reader<'_>) -> Result<u64> {
     let mut val = 0u64;
     for _ in 0..10 {
         let b = r.read_u8("nut varint")?;
-        val = val
-            .checked_shl(7)
-            .ok_or(Error::Overflow("nut varint shift"))?
-            | u64::from(b & 0x7F);
+        if val > (u64::MAX >> 7) {
+            return Err(Error::Overflow("nut varint overflow"));
+        }
+        val = (val << 7) | u64::from(b & 0x7F);
         if (b & 0x80) == 0 {
             return Ok(val);
         }
@@ -99,14 +130,14 @@ pub fn read_v(r: &mut Reader<'_>) -> Result<u64> {
 
 /// Reads a NUT length-prefixed byte string (`vb`).
 fn read_vb<'a>(r: &mut Reader<'a>, limits: &Limits) -> Result<&'a [u8]> {
-    let len = read_v(r)? as usize;
-    if len > limits.max_blob_bytes {
+    let len_u64 = read_v(r)?;
+    if len_u64 > limits.max_blob_bytes as u64 {
         return Err(Error::LimitExceeded("NUT vb field too large"));
     }
-    r.read_bytes(len, "nut vb payload")
+    r.read_bytes(len_u64 as usize, "nut vb payload")
 }
 
-/// Scans `data` for NUT startcodes and parses main/stream headers.
+/// Scans `data` for NUT startcodes using a safe BMH 8-byte skip loop and parses headers.
 pub fn parse_nut(data: &[u8], limits: &Limits) -> Result<NutFile> {
     let has_file_id = probe(data);
     if !has_file_id {
@@ -122,32 +153,37 @@ pub fn parse_nut(data: &[u8], limits: &Limits) -> Result<NutFile> {
         warnings: Vec::new(),
     };
 
+    let len = data.len();
     let mut pos = NUT_FILE_ID.len();
-    while pos + 8 <= data.len() {
+    while pos + 8 <= len {
+        // Fast Boyer-Moore-Horspool skip on the 8th byte of the candidate window.
+        let last = data[pos + 7];
+        let kind = match last {
+            0xAD | 0xDB | 0x69 | 0x4E | 0x78 => {
+                let sc = u64::from_be_bytes([
+                    data[pos],
+                    data[pos + 1],
+                    data[pos + 2],
+                    data[pos + 3],
+                    data[pos + 4],
+                    data[pos + 5],
+                    data[pos + 6],
+                    last,
+                ]);
+                NutStartcodeKind::from_u64(sc)
+            }
+            _ => None,
+        };
+        let Some(kind) = kind else {
+            pos += NUT_BMH_SKIP[last as usize] as usize;
+            continue;
+        };
+
         if nut.startcodes.len() >= limits.max_objects {
             nut.warnings
                 .push("NUT startcode scan hit max_objects limit".to_string());
             break;
         }
-        // Startcodes always begin with 'N' (0x4E).
-        if data[pos] != 0x4E {
-            pos += 1;
-            continue;
-        }
-        let sc = u64::from_be_bytes([
-            data[pos],
-            data[pos + 1],
-            data[pos + 2],
-            data[pos + 3],
-            data[pos + 4],
-            data[pos + 5],
-            data[pos + 6],
-            data[pos + 7],
-        ]);
-        let Some(kind) = NutStartcodeKind::from_u64(sc) else {
-            pos += 1;
-            continue;
-        };
 
         let mut r = Reader::new(&data[pos + 8..]);
         let forward_ptr = match read_v(&mut r) {
@@ -164,8 +200,14 @@ pub fn parse_nut(data: &[u8], limits: &Limits) -> Result<NutFile> {
         } else {
             header_consumed
         };
-        let body_abs = pos + 8 + body_start_rel;
-        let payload_len = (forward_ptr as usize).saturating_sub(4);
+        let body_abs = match (pos + 8).checked_add(body_start_rel) {
+            Some(v) => v,
+            None => {
+                nut.warnings.push("NUT body offset overflow".to_string());
+                break;
+            }
+        };
+        let payload_len = forward_ptr.saturating_sub(4).min(len as u64) as usize;
 
         nut.startcodes.push(NutStartcodeHit {
             kind,
@@ -176,8 +218,8 @@ pub fn parse_nut(data: &[u8], limits: &Limits) -> Result<NutFile> {
             nut.syncpoint_count += 1;
         }
 
-        if body_abs <= data.len() {
-            let avail = data.len() - body_abs;
+        if body_abs <= len {
+            let avail = len - body_abs;
             let clamped = payload_len.min(avail);
             let body = &data[body_abs..body_abs + clamped];
             match kind {
@@ -195,14 +237,14 @@ pub fn parse_nut(data: &[u8], limits: &Limits) -> Result<NutFile> {
             }
         }
 
-        // Advance safely (guarantee forward progress >= 1 byte).
-        let step = 8usize
-            .saturating_add(body_start_rel)
-            .saturating_add(forward_ptr as usize);
-        if step == 0 || pos.saturating_add(step) <= pos {
+        // Advance safely (guarantee forward progress >= 1 byte, immune to 32-bit truncation).
+        let step = 8u64
+            .saturating_add(body_start_rel as u64)
+            .saturating_add(forward_ptr);
+        if step == 0 || (pos as u64).saturating_add(step) >= len as u64 {
             break;
         }
-        pos = pos.saturating_add(step);
+        pos += step as usize;
     }
 
     Ok(nut)
